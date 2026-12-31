@@ -1,6 +1,5 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/exercise.dart';
 import '../models/exercise_group.dart';
 import '../models/exercise_type.dart';
@@ -297,7 +296,6 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _deleteAccount() async {
     try {
-      await DatabaseService.instance.deleteAllUserData();
       await AuthService.instance.deleteAccount();
     } catch (e) {
       if (mounted) {
@@ -358,10 +356,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildAvatar() {
-    final meta =
-        Supabase.instance.client.auth.currentUser?.userMetadata;
-    final avatarUrl =
-        meta?['avatar_url'] as String? ?? meta?['picture'] as String?;
+    final avatarUrl = AuthService.instance.avatarUrl;
     return PopupMenuButton<String>(
       onSelected: (value) {
         if (value == 'sign_out') {
