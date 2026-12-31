@@ -1,8 +1,4 @@
 class AppConfig {
-  static const supabaseUrl = 'https://wywbhjsepqndygicuwbc.supabase.co';
-  static const supabaseAnonKey =
-      'sb_publishable_6jMKuokoxh3K7-XmuHP-qQ_efLvFlH0';
-
   // From Google Cloud Console → Credentials → Web client
   static const googleWebClientId =
       '718364120617-c80vejeh4qu0cg9f3novhgiifk4e9g1i.apps.googleusercontent.com';

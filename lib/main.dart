@@ -1,6 +1,7 @@
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'config/app_config.dart';
+import 'config/firebase_options.dart';
 import 'services/auth_service.dart';
 import 'screens/home_screen.dart';
 import 'screens/sign_in_screen.dart';
@@ -8,9 +9,8 @@ import 'screens/splash_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(
-    url: AppConfig.supabaseUrl,
-    publishableKey: AppConfig.supabaseAnonKey,
+  await Firebase.initializeApp(
+    options: DefaultFirebaseOptions.currentPlatform,
   );
   await AuthService.instance.initialize();
   runApp(const ProgressApp());
@@ -42,13 +42,15 @@ class AuthGate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<AuthState>(
+    return StreamBuilder<User?>(
       stream: AuthService.instance.onAuthStateChange,
       builder: (context, snapshot) {
-        final session = snapshot.hasData
-            ? snapshot.data!.session
-            : Supabase.instance.client.auth.currentSession;
-        if (session != null) return const HomeScreen();
+        // A signed-out event is a null user, so hasData can't tell it apart from
+        // "no event yet".
+        final user = snapshot.connectionState == ConnectionState.waiting
+            ? AuthService.instance.currentUser
+            : snapshot.data;
+        if (user != null) return const HomeScreen();
         return const SignInScreen();
       },
     );

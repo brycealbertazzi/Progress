@@ -1,48 +1,98 @@
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'dart:async';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import '../models/exercise.dart';
 import '../models/exercise_group.dart';
 import '../models/exercise_type.dart';
 import '../models/workout_log.dart';
 
+typedef _Json = Map<String, dynamic>;
+
+/// Firestore layout:
+///   users/{uid}/groups/{groupId}
+///   users/{uid}/exercises/{exerciseId}, with workout logs in a `logs` map keyed
+///   by log id. Embedding them keeps a full load to one read per exercise.
+///
+/// Writes apply to the on-device cache at once and sync in the background, so
+/// saving works offline. A Firestore write's future only completes once the
+/// server confirms it, so these methods must not await it.
 class DatabaseService {
   static final DatabaseService instance = DatabaseService._();
   DatabaseService._();
 
-  final _client = Supabase.instance.client;
-  String get _uid => _client.auth.currentUser!.id;
+  final _db = FirebaseFirestore.instance;
+
+  /// The screens refer to a log by its id alone, but it lives in its exercise.
+  final _exerciseIdByLogId = <String, String>{};
+
+  DocumentReference<_Json> get _user =>
+      _db.collection('users').doc(FirebaseAuth.instance.currentUser!.uid);
+  CollectionReference<_Json> get _exercises => _user.collection('exercises');
+  CollectionReference<_Json> get _groups => _user.collection('groups');
+
+  void _sync(Future<void> write) {
+    unawaited(write.catchError((Object e, StackTrace st) {
+      debugPrint('[Database] write rejected: $e\n$st');
+    }));
+  }
 
   Future<({List<Exercise> exercises, List<ExerciseGroup> groups})> loadData() async {
-    final results = await Future.wait([
-      _client.from('exercises').select().eq('user_id', _uid).order('order_index'),
-      _client.from('workout_logs').select().eq('user_id', _uid).order('date'),
-      _client.from('exercise_groups').select().eq('user_id', _uid).order('order_index'),
-    ]);
+    final (exerciseDocs, groupDocs) = await (
+      _exercises.orderBy('order_index').get(),
+      _groups.orderBy('order_index').get(),
+    ).wait;
 
-    final exercisesData = results[0] as List<dynamic>;
-    final logsData = results[1] as List<dynamic>;
-    final groupsData = results[2] as List<dynamic>;
-
-    final logsByExercise = <String, List<WorkoutLog>>{};
-    for (final row in logsData) {
-      final exerciseId = row['exercise_id'] as String;
-      logsByExercise.putIfAbsent(exerciseId, () => []);
-      logsByExercise[exerciseId]!
-          .add(WorkoutLog.fromJson(row as Map<String, dynamic>));
+    // Offline with nothing cached looks the same as an empty account. Report it
+    // rather than showing the user that their workouts are gone.
+    if (exerciseDocs.docs.isEmpty &&
+        groupDocs.docs.isEmpty &&
+        exerciseDocs.metadata.isFromCache) {
+      throw Exception('No internet connection');
     }
 
-    final exercises = exercisesData
-        .map((e) => Exercise.fromJson(
-              e as Map<String, dynamic>,
-              logsByExercise[e['id']] ?? [],
-            ))
+    final groups = groupDocs.docs
+        .map((d) => ExerciseGroup.fromJson({...d.data(), 'id': d.id}))
+        .toList();
+    final exercises = exerciseDocs.docs
+        .map((d) =>
+            Exercise.fromJson({...d.data(), 'id': d.id}, _logsFrom(d)))
         .toList();
 
-    final groups = groupsData
-        .map((g) => ExerciseGroup.fromJson(g as Map<String, dynamic>))
-        .toList();
+    // Firestore has no foreign keys, so a group deleted on another device can
+    // leave a dangling reference. Show those items at the top level instead of
+    // letting them disappear.
+    final groupIds = groups.map((g) => g.id).toSet();
+    for (final e in exercises) {
+      if (!groupIds.contains(e.groupId)) e.groupId = null;
+    }
+    for (final g in groups) {
+      if (!groupIds.contains(g.parentGroupId)) g.parentGroupId = null;
+    }
 
     return (exercises: exercises, groups: groups);
   }
+
+  List<WorkoutLog> _logsFrom(QueryDocumentSnapshot<_Json> exercise) {
+    final logs = (exercise.data()['logs'] as _Json? ?? const {})
+        .entries
+        .map((e) => (id: e.key, json: e.value as _Json))
+        .toList()
+      ..sort((a, b) {
+        final byDate =
+            (a.json['date'] as String).compareTo(b.json['date'] as String);
+        return byDate != 0 ? byDate : _createdAt(a.json).compareTo(_createdAt(b.json));
+      });
+    for (final log in logs) {
+      _exerciseIdByLogId[log.id] = exercise.id;
+    }
+    return logs
+        .map((l) => WorkoutLog.fromJson({...l.json, 'id': l.id}))
+        .toList();
+  }
+
+  static Timestamp _createdAt(_Json json) =>
+      json['created_at'] as Timestamp? ?? Timestamp(0, 0);
 
   // Keep for backward compatibility — screens that only need exercises
   Future<List<Exercise>> loadExercises() async {
@@ -57,38 +107,38 @@ class DatabaseService {
     int orderIndex, {
     String? groupId,
   }) async {
-    final data = await _client.from('exercises').insert({
+    final doc = _exercises.doc();
+    final data = {
       'name': name,
       'exercise_type': type == ExerciseType.timeBased ? 'timeBased' : 'repBased',
       'is_bodyweight_only': isBodyweightOnly,
-      'user_id': _uid,
       'order_index': orderIndex,
       'group_id': groupId,
-    }).select().single();
-
-    return Exercise.fromJson(data, []);
+      'created_at': Timestamp.now(),
+      'logs': <String, dynamic>{},
+    };
+    _sync(doc.set(data));
+    return Exercise.fromJson({...data, 'id': doc.id}, []);
   }
 
   Future<void> updateExercise(
       String id, {required String name, required bool isBodyweightOnly}) async {
-    await _client.from('exercises').update({
+    _sync(_exercises.doc(id).update({
       'name': name,
       'is_bodyweight_only': isBodyweightOnly,
-    }).eq('id', id);
+    }));
   }
 
   Future<void> reorderExercise(String id, int orderIndex) async {
-    await _client
-        .from('exercises')
-        .update({'order_index': orderIndex}).eq('id', id);
+    _sync(_exercises.doc(id).update({'order_index': orderIndex}));
   }
 
   Future<void> moveExerciseToGroup(
       String exerciseId, String? groupId, int orderIndex) async {
-    await _client.from('exercises').update({
+    _sync(_exercises.doc(exerciseId).update({
       'group_id': groupId,
       'order_index': orderIndex,
-    }).eq('id', exerciseId);
+    }));
   }
 
   Future<ExerciseGroup> createGroup(
@@ -96,66 +146,93 @@ class DatabaseService {
     String? parentGroupId,
     required int orderIndex,
   }) async {
-    final data = await _client.from('exercise_groups').insert({
+    final doc = _groups.doc();
+    final data = {
       'name': name,
-      'user_id': _uid,
       'parent_group_id': parentGroupId,
       'order_index': orderIndex,
-    }).select().single();
-    return ExerciseGroup.fromJson(data);
+    };
+    _sync(doc.set(data));
+    return ExerciseGroup.fromJson({...data, 'id': doc.id});
   }
 
   Future<void> renameGroup(String id, String name) async {
-    await _client.from('exercise_groups').update({'name': name}).eq('id', id);
+    _sync(_groups.doc(id).update({'name': name}));
   }
 
+  /// Deletes the group and its subgroups. Their exercises are kept, ungrouped.
   Future<void> deleteGroup(String id) async {
-    await _client.from('exercise_groups').delete().eq('id', id);
+    // loadData has already cached everything, so this works offline too.
+    const cached = GetOptions(source: Source.cache);
+    final (groupDocs, exerciseDocs) =
+        await (_groups.get(cached), _exercises.get(cached)).wait;
+
+    final doomed = {id};
+    var before = 0;
+    while (doomed.length != before) {
+      before = doomed.length;
+      doomed.addAll(groupDocs.docs
+          .where((g) => doomed.contains(g.data()['parent_group_id']))
+          .map((g) => g.id));
+    }
+
+    final batch = _db.batch();
+    for (final groupId in doomed) {
+      batch.delete(_groups.doc(groupId));
+    }
+    for (final e in exerciseDocs.docs) {
+      if (doomed.contains(e.data()['group_id'])) {
+        batch.update(e.reference, {'group_id': null});
+      }
+    }
+    _sync(batch.commit());
   }
 
   Future<void> reorderGroup(String id, int orderIndex) async {
-    await _client
-        .from('exercise_groups')
-        .update({'order_index': orderIndex}).eq('id', id);
+    _sync(_groups.doc(id).update({'order_index': orderIndex}));
   }
 
   Future<void> moveGroupToParent(
       String groupId, String? parentGroupId, int orderIndex) async {
-    await _client.from('exercise_groups').update({
+    _sync(_groups.doc(groupId).update({
       'parent_group_id': parentGroupId,
       'order_index': orderIndex,
-    }).eq('id', groupId);
+    }));
   }
 
   Future<WorkoutLog> addLog(String exerciseId, WorkoutLog log) async {
-    final data = await _client
-        .from('workout_logs')
-        .insert(log.toInsertJson(exerciseId, _uid))
-        .select()
-        .single();
-    return WorkoutLog.fromJson(data);
+    final logId = _exercises.doc().id;
+    _exerciseIdByLogId[logId] = exerciseId;
+    _sync(_exercises.doc(exerciseId).update({
+      FieldPath(['logs', logId]): {
+        ...log.toJson(),
+        'created_at': Timestamp.now(),
+      },
+    }));
+    return log.copyWith(id: logId);
   }
 
   Future<void> updateLog(WorkoutLog log) async {
-    await _client
-        .from('workout_logs')
-        .update(log.toUpdateJson())
-        .eq('id', log.id!);
+    // Field by field, so created_at is left alone.
+    _sync(_exerciseOf(log.id!).update({
+      for (final MapEntry(:key, :value) in log.toJson().entries)
+        FieldPath(['logs', log.id!, key]): value,
+    }));
   }
 
   Future<void> deleteExercise(String id) async {
-    await _client.from('exercises').delete().eq('id', id);
+    _sync(_exercises.doc(id).delete());
   }
 
   Future<void> deleteLog(String id) async {
-    await _client.from('workout_logs').delete().eq('id', id);
+    _sync(_exerciseOf(id).update({
+      FieldPath(['logs', id]): FieldValue.delete(),
+    }));
   }
 
-  Future<void> deleteAllUserData() async {
-    await Future.wait([
-      _client.from('workout_logs').delete().eq('user_id', _uid),
-      _client.from('exercises').delete().eq('user_id', _uid),
-      _client.from('exercise_groups').delete().eq('user_id', _uid),
-    ]);
+  DocumentReference<_Json> _exerciseOf(String logId) {
+    final exerciseId = _exerciseIdByLogId[logId];
+    if (exerciseId == null) throw StateError('Unknown workout log $logId');
+    return _exercises.doc(exerciseId);
   }
 }

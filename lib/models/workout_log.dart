@@ -31,17 +31,7 @@ class WorkoutLog {
         isHoursUsed: (json['is_hours_used'] as bool?) ?? false,
       );
 
-  Map<String, dynamic> toInsertJson(String exerciseId, String userId) => {
-        'exercise_id': exerciseId,
-        'user_id': userId,
-        'date': _dateString(date),
-        'weight': weight,
-        'total_reps': totalReps,
-        if (totalTime != null) 'total_time': totalTime,
-        'is_hours_used': isHoursUsed,
-      };
-
-  Map<String, dynamic> toUpdateJson() => {
+  Map<String, dynamic> toJson() => {
         'date': _dateString(date),
         'weight': weight,
         'total_reps': totalReps,
